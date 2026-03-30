@@ -7,8 +7,9 @@ A recreation of the legendary **Amiga Boing Ball** demo (1984 Winter CES) in two
 
 By **Retro Erik** — [YouTube: Retro Hardware and Software](https://www.youtube.com/@RetroErik)
 
-![Olivetti Prodest PC1](https://img.shields.io/badge/Platform-Olivetti%20Prodest%20PC1-blue)
+![IBM PC / Compatible](https://img.shields.io/badge/Platform-IBM%20PC%20%2F%20Compatible-blue)
 ![CGA](https://img.shields.io/badge/Platform-CGA-blue)
+![Olivetti Prodest PC1](https://img.shields.io/badge/Platform-Olivetti%20Prodest%20PC1-blue)
 ![License](https://img.shields.io/badge/License-CC%20BY--NC%204.0-green)
 
 ### 📥 [Download PC1BOING.COM — Olivetti PC1 version](PC1%20Boing/PC1BOING.COM)
