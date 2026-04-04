@@ -90,7 +90,7 @@ CGABOING.COM
 
 ### Run on Real Hardware
 
-Copy the .COM file to a DOS boot floppy or CF card. The CGA version runs on any CGA-compatible PC. The PC1 version requires an Olivetti Prodest PC1 (or compatible M24/AT&T 6300 with V6355D chip).
+Copy the .COM file to a DOS boot floppy or CF card. The CGA version runs on any CGA-compatible PC. The PC1 version requires a machine with the Yamaha V6355D video chip — known models include the Olivetti Prodest PC1, and probably the Zenith Z-180 and PCs with the ACV-1030 ISA card.
 
 ## How It Works
 
