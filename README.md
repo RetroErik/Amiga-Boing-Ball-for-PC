@@ -114,10 +114,16 @@ Each ball pixel goes through a real-time pipeline:
 
 ### PC1 Optimizations
 
-The PC1 version includes two key optimizations:
+The PC1 version includes several key optimizations:
 
 - **Incremental rotation** — Instead of 2× IMUL per pixel (~260 cycles each), the rotated coordinates are stepped with ADD/SUB per pixel (~8 cycles). Only 2 IMULs per row remain for initialization. This reduces ~6,400 IMULs/frame to ~80.
 - **Compute-once / write-twice** — Checker colors are computed into a scanline buffer, then replayed to both screen rows (needed for aspect ratio correction: 160×200 pixels are 2× wider). Halves all remaining per-pixel work.
+- **Register-based inner loops** (thanks to Jim Leonard) — Three hot-path changes that eliminate unnecessary memory round-trips:
+  - `.compute_loop`: accumulator byte/mask moved from memory variables into DH/DL registers; buffer counter replaced with a running BX pointer
+  - `.replay_loop`: VRAM offset maintained as a running BX pointer, buffer offset as running SI — eliminates per-iteration recomputation
+  - `.get_checker_inc`: rotation span kept in DX register instead of writing to memory and reading it back
+
+  These changes save ~110,000 cycles/frame (~14ms at 8MHz), resulting in a **2–3 FPS improvement** measured on real hardware.
 
 ### Memory Layout Differences
 

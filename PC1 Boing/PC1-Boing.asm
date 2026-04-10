@@ -363,14 +363,15 @@ draw_ball:
     mov ax, [scan_left]
     and ax, 0xFFFE
     mov si, ax                  ; SI = current screen x
-    mov word [buf_count], 0
+    xor bx, bx                 ; BX = buffer byte offset (replaces buf_count)
 
 .compute_loop:
     cmp si, [scan_right]
     jg .compute_done
 
-    mov byte [acc_byte], 0
-    mov byte [acc_mask], 0xFF
+    ; DH = acc_byte, DL = acc_mask (kept in registers)
+    xor dh, dh                 ; acc_byte = 0
+    mov dl, 0xFF               ; acc_mask = 0xFF
 
     ; Pixel 0 — left pixel (high nibble)
     mov ax, si
@@ -378,10 +379,14 @@ draw_ball:
     jl .cskip_p0
     cmp ax, [scan_right]
     jg .cskip_p0
+    push bx                     ; Save buffer pointer
+    push dx                     ; Save acc_byte/acc_mask
     call .get_checker_inc
+    pop dx
+    pop bx
     shl al, 4
-    or [acc_byte], al
-    and byte [acc_mask], 0x0F
+    or dh, al
+    and dl, 0x0F
 .cskip_p0:
     ; Step rotation to next pixel
     add word [rx_acc], 237
@@ -393,27 +398,29 @@ draw_ball:
     jl .cskip_p1
     cmp ax, [scan_right]
     jg .cskip_p1
+    push bx                     ; Save buffer pointer
+    push dx                     ; Save acc_byte/acc_mask
     call .get_checker_inc
-    or [acc_byte], al
-    and byte [acc_mask], 0xF0
+    pop dx
+    pop bx
+    or dh, al
+    and dl, 0xF0
 .cskip_p1:
     ; Step rotation to next pixel
     add word [rx_acc], 237
     sub word [ry_acc], 96
 
     ; Save packed byte + mask to scanline buffer
-    mov bx, [buf_count]
-    shl bx, 1
-    mov al, [acc_byte]
-    mov [scanline_buf + bx], al
-    mov al, [acc_mask]
-    mov [scanline_buf + bx + 1], al
-    inc word [buf_count]
+    mov [scanline_buf + bx], dh
+    mov [scanline_buf + bx + 1], dl
+    add bx, 2
 
     add si, 2
     jmp .compute_loop
 
 .compute_done:
+    shr bx, 1
+    mov [buf_count], bx         ; Store final count for replay loops
     ; === Replay buffer to both screen rows (aspect ratio) ===
     mov word [row_pass], 0
 
@@ -445,41 +452,40 @@ draw_ball:
     ; Replay scanline_buf to this screen row
     mov ax, [scan_left]
     and ax, 0xFFFE
-    mov si, ax                  ; SI = current screen x
-    xor cx, cx                  ; CX = buffer index
+    shr ax, 1
+    add bx, ax                 ; BX = row_base + starting byte offset
+    mov dx, [buf_count]        ; DX = loop limit (in registers)
+    xor cx, cx                 ; CX = buffer index
+    mov si, cx                 ; SI = buffer byte offset (cx*2)
 
 .replay_loop:
-    cmp cx, [buf_count]
+    cmp cx, dx
     jge .skip_row
 
     ; Load saved byte and mask from buffer
-    mov di, cx
-    shl di, 1
-    mov al, [scanline_buf + di]     ; acc_byte
-    mov ah, [scanline_buf + di + 1] ; acc_mask
+    mov al, [scanline_buf + si]     ; acc_byte
+    mov ah, [scanline_buf + si + 1] ; acc_mask
 
     cmp ah, 0xFF
     je .replay_next             ; No ball pixels — skip
 
-    ; Compute byte offset in screen buffer
-    mov dx, si
-    shr dx, 1
-    add dx, bx                 ; row_base + x/2
-    mov di, dx
+    mov di, bx                  ; DI = VRAM byte offset
 
     cmp ah, 0
     jne .replay_partial
     mov [es:di], al             ; Both pixels — direct write
     jmp .replay_next
 .replay_partial:
-    mov dl, [es:di]             ; Read-modify-write
-    and dl, ah
-    or  dl, al
-    mov [es:di], dl
+    mov ch, [es:di]             ; Read-modify-write
+    and ch, ah
+    or  ch, al
+    mov [es:di], ch
+    xor ch, ch                  ; Restore CX high byte
 
 .replay_next:
     inc cx
-    add si, 2
+    add si, 2                   ; Advance buffer pointer
+    inc bx                      ; Advance VRAM byte offset
     jmp .replay_loop
 
 .skip_row:
@@ -499,6 +505,8 @@ draw_ball:
 ; --- Checker color from incremental rotation ---
 ; Uses rx_acc/ry_acc instead of per-pixel IMUL.
 ; Output: AL = COLOR_RED (2) or COLOR_WHITE (3)
+; rot_span kept in DX register through latitude section to avoid
+; memory round-trip. rot_lat stays in memory (MUL clobbers DX).
 .get_checker_inc:
     mov cx, [rx_acc]
     sar cx, 8                   ; rx
@@ -521,7 +529,7 @@ draw_ball:
 
     xor ah, ah
     mov al, [span_half + bx]
-    mov [rot_span], ax
+    mov dx, ax                  ; DX = rot_span (register)
 
     mov al, [sphere_angle + bx]
     test cx, cx
@@ -542,9 +550,9 @@ draw_ball:
     jle .rx_ok
     mov ax, BALL_RADIUS
 .rx_ok:
-    cmp word [rot_span], 0
-    je .edge
-    mov bx, [rot_span]
+    test dx, dx                 ; rot_span in DX
+    jz .edge
+    mov bx, dx                  ; BX = rot_span
     shl bx, 1
     mul word [recip_R + bx]
     mov al, ah
