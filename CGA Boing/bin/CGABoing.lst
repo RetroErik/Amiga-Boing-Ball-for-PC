@@ -1,0 +1,863 @@
+     1                                  ; ============================================
+     2                                  ; Amiga Boing Ball Demo — CGA Version
+     3                                  ; By Retro Erik, 2026
+     4                                  ;
+     5                                  ; DOS .COM executable for IBM CGA compatible
+     6                                  ; Mode 4: 320x200, palette 1 high intensity
+     7                                  ; Colors: black, cyan, magenta, white
+     8                                  ;
+     9                                  ; Controls: ESC = quit
+    10                                  ; Assemble: nasm -f bin cgaboing.asm -o CGABOING.COM
+    11                                  ; ============================================
+    12                                  
+    13                                  [BITS 16]
+    14                                  CPU 186
+    15                                  [ORG 0x0100]
+    16                                  
+    17                                  ; --- Screen geometry ---
+    18                                  SCREEN_WIDTH    equ 320
+    19                                  SCREEN_HEIGHT   equ 200
+    20                                  CGA_SEGMENT     equ 0xB800
+    21                                  CGA_ODD         equ 0x2000      ; CGA odd scanline bank
+    22                                  BUFFER_ODD      equ 0x2000      ; Same offset in our buffers
+    23                                  
+    24                                  ; --- CGA palette 1, high intensity ---
+    25                                  COLOR_BG        equ 0           ; Black background
+    26                                  COLOR_GRID      equ 1           ; Cyan grid lines
+    27                                  COLOR_RED       equ 2           ; Magenta (red checkers)
+    28                                  COLOR_WHITE     equ 3           ; White checkers
+    29                                  
+    30                                  ; --- Ball parameters ---
+    31                                  BALL_RADIUS     equ 40          ; Pixels (80px diameter)
+    32                                  BALL_START_X    equ 160         ; Center of screen
+    33                                  BALL_GROUND_Y   equ 124         ; Y at floor level
+    34                                  BOUNCE_HEIGHT   equ 55          ; Max bounce above ground
+    35                                  
+    36                                  ; --- Grid layout (Amiga-style room) ---
+    37                                  GRID_LEFT       equ 62          ; Wall left edge
+    38                                  GRID_RIGHT      equ 257         ; Wall right edge (15*13 + 62)
+    39                                  WALL_COL_SP     equ 13          ; Column spacing (13px wide)
+    40                                  WALL_ROW_SP     equ 11          ; Row spacing (11px tall = square on 4:3)
+    41                                  WALL_BOTTOM     equ 165         ; 15 rows * 11px
+    42                                  FLOOR_DEPTH     equ 25          ; Floor extends 25px below wall
+    43                                  FLOOR_LEFT      equ 8           ; Floor widens to near-screen edges
+    44                                  FLOOR_RIGHT     equ 308
+    45                                  FLOOR_COL_SP    equ 20          ; Floor column spacing at bottom
+    46                                  
+    47                                  ; ============================================
+    48                                  ; Entry Point
+    49                                  ; ============================================
+    50                                  start:
+    51                                      ; Set CGA mode 4 (320x200, 4 colors)
+    52 00000000 B80400                      mov ax, 0x0004
+    53 00000003 CD10                        int 0x10
+    54                                  
+    55                                      ; Select palette 1, bright, black background
+    56 00000005 BAD903                      mov dx, 0x3D9
+    57 00000008 B030                        mov al, 00110000b
+    58 0000000A EE                          out dx, al
+    59                                  
+    60                                      ; Allocate two 16KB off-screen buffers past our code
+    61 0000000B 8CC8                        mov ax, cs
+    62 0000000D 050002                      add ax, 0x0200
+    63 00000010 A3[1805]                    mov [buffer_seg], ax        ; Back buffer
+    64 00000013 050004                      add ax, 0x0400
+    65 00000016 A3[1A05]                    mov [grid_seg], ax          ; Pre-rendered grid
+    66                                  
+    67                                      ; Draw the grid once into grid_seg
+    68 00000019 E82103                      call prerender_grid
+    69                                  
+    70                                      ; Set initial state
+    71 0000001C C706[1C05]A000              mov word [ball_x], BALL_START_X
+    72 00000022 C706[1E05]4500              mov word [ball_y], BALL_GROUND_Y - BOUNCE_HEIGHT
+    73 00000028 C706[2005]0500              mov word [ball_dx], 5
+    74 0000002E C706[2205]0000              mov word [frame], 0
+    75 00000034 C706[2405]0000              mov word [rotation], 0
+    76                                  
+    77                                  ; ============================================
+    78                                  ; Main Loop
+    79                                  ; ============================================
+    80                                  main_loop:
+    81 0000003A E84204                      call restore_grid           ; Copy grid to back buffer
+    82 0000003D E8A100                      call calculate_bounce       ; Update ball Y from bounce table
+    83 00000040 E8D100                      call draw_ball              ; Render sphere-mapped ball
+    84 00000043 E88404                      call wait_vsync             ; Sync to vertical retrace
+    85 00000046 E85C04                      call flip_buffer            ; Copy back buffer to VRAM
+    86                                  
+    87                                      ; Advance animation state
+    88 00000049 FF06[2205]                  inc word [frame]
+    89 0000004D 8306[2405]04                add word [rotation], 4
+    90                                  
+    91                                      ; Move ball horizontally
+    92 00000052 A1[1C05]                    mov ax, [ball_x]
+    93 00000055 0306[2005]                  add ax, [ball_dx]
+    94 00000059 A3[1C05]                    mov [ball_x], ax
+    95                                  
+    96                                      ; Bounce off walls
+    97 0000005C 83F83C                      cmp ax, BALL_RADIUS + 20
+    98 0000005F 7F09                        jg .no_left
+    99 00000061 C706[2005]0500              mov word [ball_dx], 5
+   100 00000067 E87204                      call play_boing
+   101                                  .no_left:
+   102 0000006A A1[1C05]                    mov ax, [ball_x]
+   103 0000006D 3D0401                      cmp ax, SCREEN_WIDTH - BALL_RADIUS - 20
+   104 00000070 7C09                        jl .no_right
+   105 00000072 C706[2005]FBFF              mov word [ball_dx], -5
+   106 00000078 E86104                      call play_boing
+   107                                  .no_right:
+   108                                  
+   109                                      ; Check for ESC key
+   110 0000007B B401                        mov ah, 1
+   111 0000007D CD16                        int 0x16
+   112 0000007F 74B9                        jz main_loop
+   113 00000081 B400                        mov ah, 0
+   114 00000083 CD16                        int 0x16
+   115 00000085 3C1B                        cmp al, 27
+   116 00000087 75B1                        jne main_loop
+   117                                  
+   118                                      ; Silence speaker and exit
+   119 00000089 E461                        in al, 0x61
+   120 0000008B 24FC                        and al, 0xFC
+   121 0000008D E661                        out 0x61, al
+   122 0000008F B80300                      mov ax, 0x0003
+   123 00000092 CD10                        int 0x10
+   124 00000094 B8004C                      mov ax, 0x4C00
+   125 00000097 CD21                        int 0x21
+   126                                  
+   127                                  ; ============================================
+   128                                  ; Put Pixel into buffer (ES must point to buffer)
+   129                                  ; Input: SI = x, DI = y, CL = color (0-3)
+   130                                  ; ============================================
+   131                                  put_pixel:
+   132 00000099 50                          push ax
+   133 0000009A 53                          push bx
+   134 0000009B 52                          push dx
+   135                                  
+   136                                      ; Look up the AND mask and OR value for this pixel position
+   137 0000009C 89F0                        mov ax, si
+   138 0000009E 83E003                      and ax, 3
+   139 000000A1 89C3                        mov bx, ax
+   140 000000A3 8A97[4A06]                  mov dl, [pixel_mask + bx]   ; AND mask (clears 2 bits)
+   141 000000A7 C1E302                      shl bx, 2
+   142 000000AA 30E4                        xor ah, ah
+   143 000000AC 88C8                        mov al, cl
+   144 000000AE 01C3                        add bx, ax
+   145 000000B0 8AB7[4E06]                  mov dh, [pixel_or + bx]    ; OR value (sets color)
+   146                                  
+   147                                      ; Compute byte offset: (y/2)*80 + x/4, odd rows at +2000h
+   148 000000B4 89F8                        mov ax, di
+   149 000000B6 D1E8                        shr ax, 1
+   150 000000B8 89C3                        mov bx, ax
+   151 000000BA C1E306                      shl bx, 6                  ; *64
+   152 000000BD C1E004                      shl ax, 4                  ; *16
+   153 000000C0 01C3                        add bx, ax                 ; = *80
+   154 000000C2 F7C70100                    test di, 1
+   155 000000C6 7404                        jz .even
+   156 000000C8 81C30020                    add bx, BUFFER_ODD
+   157                                  .even:
+   158 000000CC 89F0                        mov ax, si
+   159 000000CE C1E802                      shr ax, 2
+   160 000000D1 01C3                        add bx, ax
+   161                                  
+   162                                      ; Read-modify-write
+   163 000000D3 268A07                      mov al, [es:bx]
+   164 000000D6 20D0                        and al, dl
+   165 000000D8 08F0                        or  al, dh
+   166 000000DA 268807                      mov [es:bx], al
+   167                                  
+   168 000000DD 5A                          pop dx
+   169 000000DE 5B                          pop bx
+   170 000000DF 58                          pop ax
+   171 000000E0 C3                          ret
+   172                                  
+   173                                  ; ============================================
+   174                                  ; Calculate Ball Y from Bounce Table
+   175                                  ; Uses a half-sine arc: fast at ground, slow at apex
+   176                                  ; ============================================
+   177                                  calculate_bounce:
+   178 000000E1 50                          push ax
+   179 000000E2 53                          push bx
+   180                                  
+   181 000000E3 8B1E[2205]                  mov bx, [frame]
+   182 000000E7 D1E3                        shl bx, 1                  ; 2 entries per frame (faster bounce)
+   183 000000E9 83E37E                      and bx, 0x7E               ; Wrap to 64 entries
+   184 000000EC 8B87[2605]                  mov ax, [bounce_table + bx]
+   185                                  
+   186                                      ; Scale to bounce height: y_offset = table * BOUNCE_HEIGHT / 256
+   187 000000F0 BB3700                      mov bx, BOUNCE_HEIGHT
+   188 000000F3 F7E3                        mul bx
+   189 000000F5 88E0                        mov al, ah
+   190 000000F7 30E4                        xor ah, ah
+   191                                  
+   192                                      ; Ball Y = ground level - offset
+   193 000000F9 BB7C00                      mov bx, BALL_GROUND_Y
+   194 000000FC 29C3                        sub bx, ax
+   195 000000FE 891E[1E05]                  mov [ball_y], bx
+   196                                  
+   197                                      ; Boing sound at bottom of each bounce
+   198 00000102 8B1E[2205]                  mov bx, [frame]
+   199 00000106 83E31F                      and bx, 0x1F
+   200 00000109 83FB00                      cmp bx, 0
+   201 0000010C 7503                        jne .no_boing
+   202 0000010E E8CB03                      call play_boing
+   203                                  .no_boing:
+   204 00000111 5B                          pop bx
+   205 00000112 58                          pop ax
+   206 00000113 C3                          ret
+   207                                  
+   208                                  ; ============================================
+   209                                  ; Draw Ball — Sphere-Mapped Checkerboard
+   210                                  ;
+   211                                  ; For each scanline of the ball:
+   212                                  ;   1. Look up circle width from span_half table
+   213                                  ;   2. Apply 22° tilt rotation to get (rx, ry)
+   214                                  ;   3. Map ry → latitude angle via sphere_angle table
+   215                                  ;   4. Normalize rx → longitude via reciprocal multiply
+   216                                  ;   5. Combine longitude + latitude + rotation → checker color
+   217                                  ;   6. Pack 4 pixels per CGA byte, write to buffer
+   218                                  ; ============================================
+   219                                  draw_ball:
+   220 00000114 60                          pusha
+   221 00000115 06                          push es
+   222                                  
+   223 00000116 A1[1805]                    mov ax, [buffer_seg]
+   224 00000119 8EC0                        mov es, ax
+   225                                  
+   226 0000011B C706[2703]D8FF              mov word [ball_iy], -BALL_RADIUS
+   227                                  
+   228                                  .y_loop:
+   229                                      ; Get circle half-width for this row
+   230 00000121 8B1E[2703]                  mov bx, [ball_iy]
+   231 00000125 85DB                        test bx, bx
+   232 00000127 7902                        jns .iy_pos
+   233 00000129 F7DB                        neg bx
+   234                                  .iy_pos:
+   235 0000012B 30FF                        xor bh, bh
+   236 0000012D 8A87[CF05]                  mov al, [span_half + bx]
+   237 00000131 84C0                        test al, al
+   238 00000133 7503E9DE01                  jz .next_y                  ; Zero width = outside circle
+   239 00000138 30E4                        xor ah, ah
+   240 0000013A A3[2903]                    mov [span_w], ax
+   241                                  
+   242                                      ; Check screen Y bounds
+   243 0000013D 8B3E[1E05]                  mov di, [ball_y]
+   244 00000141 033E[2703]                  add di, [ball_iy]
+   245 00000145 83FF00                      cmp di, 0
+   246 00000148 7D03E9C901                  jl .next_y
+   247 0000014D 81FFC800                    cmp di, SCREEN_HEIGHT
+   248 00000151 7C03E9C001                  jge .next_y
+   249                                  
+   250                                      ; Compute CGA row offset: (y/2)*80, odd rows at +2000h
+   251 00000156 89F8                        mov ax, di
+   252 00000158 D1E8                        shr ax, 1
+   253 0000015A 89C3                        mov bx, ax
+   254 0000015C C1E306                      shl bx, 6
+   255 0000015F C1E004                      shl ax, 4
+   256 00000162 01C3                        add bx, ax
+   257 00000164 F7C70100                    test di, 1
+   258 00000168 7404                        jz .row_even
+   259 0000016A 81C30020                    add bx, BUFFER_ODD
+   260                                  .row_even:
+   261 0000016E 891E[2B03]                  mov [row_base], bx
+   262                                  
+   263                                      ; Pre-compute tilt rotation components for this row
+   264                                      ; 22° tilt: cos≈237/256, sin≈96/256
+   265 00000172 6906[2703]ED00              imul ax, [ball_iy], 237     ; iy * cos
+   266 00000178 A3[2D03]                    mov [iy_cos], ax
+   267 0000017B 6B06[2703]60                imul ax, [ball_iy], 96      ; iy * sin
+   268 00000180 A3[2F03]                    mov [iy_sin], ax
+   269                                  
+   270                                      ; Compute visible X range, clipped to screen
+   271 00000183 A1[1C05]                    mov ax, [ball_x]
+   272 00000186 89C3                        mov bx, ax
+   273 00000188 2B06[2903]                  sub ax, [span_w]
+   274 0000018C 031E[2903]                  add bx, [span_w]
+   275 00000190 83F800                      cmp ax, 0
+   276 00000193 7D02                        jge .l_ok
+   277 00000195 31C0                        xor ax, ax
+   278                                  .l_ok:
+   279 00000197 81FB3F01                    cmp bx, SCREEN_WIDTH - 1
+   280 0000019B 7E03                        jle .r_ok
+   281 0000019D BB3F01                      mov bx, SCREEN_WIDTH - 1
+   282                                  .r_ok:
+   283 000001A0 39D8                        cmp ax, bx
+   284 000001A2 7E03E96F01                  jg .next_y
+   285 000001A7 A3[3503]                    mov [scan_left], ax
+   286 000001AA 891E[3703]                  mov [scan_right], bx
+   287                                  
+   288                                      ; Align to 4-pixel CGA byte boundary
+   289 000001AE 83E0FC                      and ax, 0xFFFC
+   290 000001B1 89C6                        mov si, ax
+   291                                  
+   292                                      ; --- Process 4 pixels at a time (one CGA byte) ---
+   293                                  .byte_loop:
+   294 000001B3 3B36[3703]                  cmp si, [scan_right]
+   295 000001B7 7E03E95A01                  jg .next_y
+   296                                  
+   297                                      ; Byte offset in buffer
+   298 000001BC 89F0                        mov ax, si
+   299 000001BE C1E802                      shr ax, 2
+   300 000001C1 0306[2B03]                  add ax, [row_base]
+   301 000001C5 A3[3903]                    mov [byte_off], ax
+   302                                  
+   303 000001C8 C606[3B03]00                mov byte [acc_byte], 0      ; Accumulated pixel colors
+   304 000001CD C606[3C03]FF                mov byte [acc_mask], 0xFF   ; Accumulated clear mask
+   305                                  
+   306                                      ; Pixel 0 (bits 7:6)
+   307 000001D2 89F0                        mov ax, si
+   308 000001D4 3B06[3503]                  cmp ax, [scan_left]
+   309 000001D8 7C19                        jl .skip_p0
+   310 000001DA 3B06[3703]                  cmp ax, [scan_right]
+   311 000001DE 7F13                        jg .skip_p0
+   312 000001E0 2B06[1C05]                  sub ax, [ball_x]
+   313 000001E4 E89D00                      call .get_checker
+   314 000001E7 C0E006                      shl al, 6
+   315 000001EA 0806[3B03]                  or [acc_byte], al
+   316 000001EE 8026[3C03]3F                and byte [acc_mask], 00111111b
+   317                                  .skip_p0:
+   318                                  
+   319                                      ; Pixel 1 (bits 5:4)
+   320 000001F3 8D4401                      lea ax, [si+1]
+   321 000001F6 3B06[3503]                  cmp ax, [scan_left]
+   322 000001FA 7C19                        jl .skip_p1
+   323 000001FC 3B06[3703]                  cmp ax, [scan_right]
+   324 00000200 7F13                        jg .skip_p1
+   325 00000202 2B06[1C05]                  sub ax, [ball_x]
+   326 00000206 E87B00                      call .get_checker
+   327 00000209 C0E004                      shl al, 4
+   328 0000020C 0806[3B03]                  or [acc_byte], al
+   329 00000210 8026[3C03]CF                and byte [acc_mask], 11001111b
+   330                                  .skip_p1:
+   331                                  
+   332                                      ; Pixel 2 (bits 3:2)
+   333 00000215 8D4402                      lea ax, [si+2]
+   334 00000218 3B06[3503]                  cmp ax, [scan_left]
+   335 0000021C 7C19                        jl .skip_p2
+   336 0000021E 3B06[3703]                  cmp ax, [scan_right]
+   337 00000222 7F13                        jg .skip_p2
+   338 00000224 2B06[1C05]                  sub ax, [ball_x]
+   339 00000228 E85900                      call .get_checker
+   340 0000022B C0E002                      shl al, 2
+   341 0000022E 0806[3B03]                  or [acc_byte], al
+   342 00000232 8026[3C03]F3                and byte [acc_mask], 11110011b
+   343                                  .skip_p2:
+   344                                  
+   345                                      ; Pixel 3 (bits 1:0)
+   346 00000237 8D4403                      lea ax, [si+3]
+   347 0000023A 3B06[3503]                  cmp ax, [scan_left]
+   348 0000023E 7C16                        jl .skip_p3
+   349 00000240 3B06[3703]                  cmp ax, [scan_right]
+   350 00000244 7F10                        jg .skip_p3
+   351 00000246 2B06[1C05]                  sub ax, [ball_x]
+   352 0000024A E83700                      call .get_checker
+   353 0000024D 0806[3B03]                  or [acc_byte], al
+   354 00000251 8026[3C03]FC                and byte [acc_mask], 11111100b
+   355                                  .skip_p3:
+   356                                  
+   357                                      ; Write accumulated byte to buffer
+   358 00000256 8B1E[3903]                  mov bx, [byte_off]
+   359 0000025A 803E[3C03]FF                cmp byte [acc_mask], 0xFF
+   360 0000025F 741D                        je .byte_next               ; No ball pixels — skip
+   361 00000261 803E[3C03]00                cmp byte [acc_mask], 0
+   362 00000266 7508                        jne .partial
+   363 00000268 A0[3B03]                    mov al, [acc_byte]          ; All 4 pixels are ball — direct write
+   364 0000026B 268807                      mov [es:bx], al
+   365 0000026E EB0E                        jmp .byte_next
+   366                                  .partial:
+   367 00000270 268A07                      mov al, [es:bx]            ; Partial — read-modify-write
+   368 00000273 2206[3C03]                  and al, [acc_mask]
+   369 00000277 0A06[3B03]                  or  al, [acc_byte]
+   370 0000027B 268807                      mov [es:bx], al
+   371                                  
+   372                                  .byte_next:
+   373 0000027E 83C604                      add si, 4
+   374 00000281 E92FFF                      jmp .byte_loop
+   375                                  
+   376                                  ; --- Sphere-mapped checker color ---
+   377                                  ; Input:  AX = ix (horizontal offset from ball center)
+   378                                  ; Output: AL = CGA color (2=magenta or 3=white)
+   379                                  .get_checker:
+   380                                      ; Rotate (ix, iy) by 22° tilt
+   381                                      ; rx = ix*cos + iy*sin,  ry = -ix*sin + iy*cos
+   382 00000284 69C8ED00                    imul cx, ax, 237            ; ix * cos
+   383 00000288 030E[2F03]                  add cx, [iy_sin]            ; + iy * sin
+   384 0000028C 6BD0A0                      imul dx, ax, -96            ; -ix * sin
+   385 0000028F 0316[2D03]                  add dx, [iy_cos]            ; + iy * cos
+   386 00000293 C1F908                      sar cx, 8                   ; rx (fixed-point >> 8)
+   387 00000296 C1FA08                      sar dx, 8                   ; ry
+   388 00000299 51                          push cx                     ; Save rx for longitude
+   389                                  
+   390                                      ; --- Latitude from ry ---
+   391 0000029A 89D0                        mov ax, dx
+   392 0000029C 89C1                        mov cx, ax                  ; cx = signed ry
+   393 0000029E 85C0                        test ax, ax
+   394 000002A0 7902                        jns .ry_pos
+   395 000002A2 F7D8                        neg ax
+   396                                  .ry_pos:
+   397 000002A4 83F828                      cmp ax, BALL_RADIUS
+   398 000002A7 7E03                        jle .ry_ok
+   399 000002A9 B82800                      mov ax, BALL_RADIUS
+   400                                  .ry_ok:
+   401 000002AC 89C3                        mov bx, ax                  ; bx = |ry|
+   402                                  
+   403                                      ; Look up circle width at this latitude (for normalization)
+   404 000002AE 30E4                        xor ah, ah
+   405 000002B0 8A87[CF05]                  mov al, [span_half + bx]
+   406 000002B4 A3[3103]                    mov [rot_span], ax
+   407                                  
+   408                                      ; Look up latitude angle from sphere table
+   409 000002B7 8A87[A605]                  mov al, [sphere_angle + bx]
+   410 000002BB 85C9                        test cx, cx
+   411 000002BD 7902                        jns .lat_pos
+   412 000002BF F7D8                        neg ax
+   413                                  .lat_pos:
+   414 000002C1 C1F805                      sar ax, 5                   ; Scale to checker grid
+   415 000002C4 A3[3303]                    mov [rot_lat], ax
+   416                                  
+   417                                      ; --- Longitude from rx ---
+   418 000002C7 58                          pop ax                      ; Restore rx
+   419 000002C8 89C1                        mov cx, ax                  ; cx = signed rx
+   420 000002CA 85C0                        test ax, ax
+   421 000002CC 7902                        jns .rx_pos
+   422 000002CE F7D8                        neg ax
+   423                                  .rx_pos:
+   424 000002D0 83F828                      cmp ax, BALL_RADIUS
+   425 000002D3 7E03                        jle .rx_ok
+   426 000002D5 B82800                      mov ax, BALL_RADIUS
+   427                                  .rx_ok:
+   428                                      ; Normalize |rx| to sphere surface via reciprocal multiply
+   429                                      ; normalized = |rx| * (R * 256 / rot_span) >> 8
+   430 000002D8 833E[3103]00                cmp word [rot_span], 0
+   431 000002DD 7434                        je .edge
+   432 000002DF 8B1E[3103]                  mov bx, [rot_span]
+   433 000002E3 D1E3                        shl bx, 1
+   434 000002E5 F7A7[F805]                  mul word [recip_R + bx]     ; DX:AX = |rx| * reciprocal
+   435 000002E9 88E0                        mov al, ah
+   436 000002EB 88D4                        mov ah, dl                  ; AX = result >> 8
+   437 000002ED 83F828                      cmp ax, BALL_RADIUS
+   438 000002F0 7E03                        jle .norm_ok
+   439 000002F2 B82800                      mov ax, BALL_RADIUS
+   440                                  .norm_ok:
+   441                                      ; Look up longitude angle
+   442 000002F5 89C3                        mov bx, ax
+   443 000002F7 30E4                        xor ah, ah
+   444 000002F9 8A87[A605]                  mov al, [sphere_angle + bx]
+   445 000002FD 85C9                        test cx, cx
+   446 000002FF 7902                        jns .lon_pos
+   447 00000301 F7D8                        neg ax
+   448                                  .lon_pos:
+   449                                      ; Combine: (longitude + rotation) / 32 + latitude → checker parity
+   450 00000303 0306[2405]                  add ax, [rotation]
+   451 00000307 C1F805                      sar ax, 5
+   452 0000030A 0306[3303]                  add ax, [rot_lat]
+   453 0000030E 2401                        and al, 1
+   454 00000310 0402                        add al, COLOR_RED           ; 0→magenta, 1→white
+   455 00000312 C3                          ret
+   456                                  
+   457                                  .edge:
+   458 00000313 B002                        mov al, COLOR_RED
+   459 00000315 C3                          ret
+   460                                  
+   461                                  .next_y:
+   462 00000316 FF06[2703]                  inc word [ball_iy]
+   463 0000031A 833E[2703]29                cmp word [ball_iy], BALL_RADIUS + 1
+   464 0000031F 7D03E9FDFD                  jl .y_loop
+   465                                  
+   466 00000324 07                          pop es
+   467 00000325 61                          popa
+   468 00000326 C3                          ret
+   469                                  
+   470                                  ; --- draw_ball working variables ---
+   471 00000327 0000                    ball_iy:    dw 0
+   472 00000329 0000                    span_w:     dw 0
+   473 0000032B 0000                    row_base:   dw 0
+   474 0000032D 0000                    iy_cos:     dw 0
+   475 0000032F 0000                    iy_sin:     dw 0
+   476 00000331 0000                    rot_span:   dw 0
+   477 00000333 0000                    rot_lat:    dw 0
+   478 00000335 0000                    scan_left:  dw 0
+   479 00000337 0000                    scan_right: dw 0
+   480 00000339 0000                    byte_off:   dw 0
+   481 0000033B 00                      acc_byte:   db 0
+   482 0000033C 00                      acc_mask:   db 0
+   483                                  
+   484                                  ; ============================================
+   485                                  ; Prerender Grid (called once at startup)
+   486                                  ;
+   487                                  ; Amiga-style room: 15x15 back wall + 3-row perspective floor
+   488                                  ; Wall cells are 13x11 pixels (square on 4:3 CRT)
+   489                                  ; Floor fans out from wall width to ~95% screen width
+   490                                  ; ============================================
+   491                                  prerender_grid:
+   492 0000033D 60                          pusha
+   493 0000033E 06                          push es
+   494                                  
+   495                                      ; Clear grid buffer to black
+   496 0000033F A1[1A05]                    mov ax, [grid_seg]
+   497 00000342 8EC0                        mov es, ax
+   498 00000344 31FF                        xor di, di
+   499 00000346 31C0                        xor ax, ax
+   500 00000348 B9A00F                      mov cx, 4000
+   501 0000034B F3AB                        rep stosw
+   502 0000034D BF0020                      mov di, BUFFER_ODD
+   503 00000350 B9A00F                      mov cx, 4000
+   504 00000353 F3AB                        rep stosw
+   505                                  
+   506                                      ; --- Back wall: 16 vertical lines ---
+   507 00000355 C706[7904]0000              mov word [g_idx], 0
+   508                                  .wall_v_loop:
+   509 0000035B 833E[7904]10                cmp word [g_idx], 16
+   510 00000360 7D27                        jge .wall_h_start
+   511 00000362 A1[7904]                    mov ax, [g_idx]
+   512 00000365 6BC00D                      imul ax, ax, WALL_COL_SP
+   513 00000368 83C03E                      add ax, GRID_LEFT
+   514 0000036B A3[7704]                    mov [g_x], ax
+   515 0000036E BF0000                      mov di, 0
+   516                                  .wall_v_y:
+   517 00000371 81FFA500                    cmp di, WALL_BOTTOM
+   518 00000375 7F0C                        jg .wall_v_next
+   519 00000377 8B36[7704]                  mov si, [g_x]
+   520 0000037B B101                        mov cl, COLOR_GRID
+   521 0000037D E819FD                      call put_pixel
+   522 00000380 47                          inc di
+   523 00000381 EBEE                        jmp .wall_v_y
+   524                                  .wall_v_next:
+   525 00000383 FF06[7904]                  inc word [g_idx]
+   526 00000387 EBD2                        jmp .wall_v_loop
+   527                                  
+   528                                  .wall_h_start:
+   529                                      ; --- Back wall: 16 horizontal lines ---
+   530 00000389 C706[7904]0000              mov word [g_idx], 0
+   531                                  .wall_h_loop:
+   532 0000038F 833E[7904]10                cmp word [g_idx], 16
+   533 00000394 7D1F                        jge .floor_vlines
+   534 00000396 A1[7904]                    mov ax, [g_idx]
+   535 00000399 6BC00B                      imul ax, ax, WALL_ROW_SP
+   536 0000039C 89C7                        mov di, ax
+   537 0000039E BE3E00                      mov si, GRID_LEFT
+   538                                  .wall_h_x:
+   539 000003A1 81FE0201                    cmp si, GRID_RIGHT + 1
+   540 000003A5 7D08                        jge .wall_h_next
+   541 000003A7 B101                        mov cl, COLOR_GRID
+   542 000003A9 E8EDFC                      call put_pixel
+   543 000003AC 46                          inc si
+   544 000003AD EBF2                        jmp .wall_h_x
+   545                                  .wall_h_next:
+   546 000003AF FF06[7904]                  inc word [g_idx]
+   547 000003B3 EBDA                        jmp .wall_h_loop
+   548                                  
+   549                                  .floor_vlines:
+   550                                      ; --- Floor: 16 vertical lines fanning from wall to screen edges ---
+   551 000003B5 C706[7904]0000              mov word [g_idx], 0
+   552                                  .fv_col_loop:
+   553 000003BB 833E[7904]10                cmp word [g_idx], 16
+   554 000003C0 7D53                        jge .floor_hlines
+   555                                  
+   556                                      ; Top of line: wall grid position
+   557 000003C2 A1[7904]                    mov ax, [g_idx]
+   558 000003C5 6BC00D                      imul ax, ax, WALL_COL_SP
+   559 000003C8 83C03E                      add ax, GRID_LEFT
+   560 000003CB A3[7704]                    mov [g_x], ax
+   561                                  
+   562                                      ; Bottom of line: floor grid position
+   563 000003CE A1[7904]                    mov ax, [g_idx]
+   564 000003D1 6BC014                      imul ax, ax, FLOOR_COL_SP
+   565 000003D4 83C008                      add ax, FLOOR_LEFT
+   566 000003D7 A3[7B04]                    mov [g_base], ax
+   567                                  
+   568                                      ; Interpolate x from wall to floor across FLOOR_DEPTH rows
+   569 000003DA BFA600                      mov di, WALL_BOTTOM + 1
+   570                                  .fv_y_loop:
+   571 000003DD 81FFBF00                    cmp di, 191
+   572 000003E1 7D2C                        jge .fv_col_next
+   573 000003E3 89F8                        mov ax, di
+   574 000003E5 2DA500                      sub ax, WALL_BOTTOM         ; t = distance below wall
+   575 000003E8 8B1E[7B04]                  mov bx, [g_base]
+   576 000003EC 2B1E[7704]                  sub bx, [g_x]              ; delta_x = floor_x - wall_x
+   577 000003F0 F7EB                        imul bx                     ; DX:AX = t * delta_x
+   578 000003F2 BB1900                      mov bx, FLOOR_DEPTH
+   579 000003F5 F7FB                        idiv bx                     ; AX = interpolated offset
+   580 000003F7 0306[7704]                  add ax, [g_x]
+   581 000003FB 83F800                      cmp ax, 0
+   582 000003FE 7C0C                        jl .fv_y_skip
+   583 00000400 3D3F01                      cmp ax, 319
+   584 00000403 7F07                        jg .fv_y_skip
+   585 00000405 89C6                        mov si, ax
+   586 00000407 B101                        mov cl, COLOR_GRID
+   587 00000409 E88DFC                      call put_pixel
+   588                                  .fv_y_skip:
+   589 0000040C 47                          inc di
+   590 0000040D EBCE                        jmp .fv_y_loop
+   591                                  .fv_col_next:
+   592 0000040F FF06[7904]                  inc word [g_idx]
+   593 00000413 EBA6                        jmp .fv_col_loop
+   594                                  
+   595                                  .floor_hlines:
+   596                                      ; --- Floor: 3 horizontal lines at perspective boundaries ---
+   597 00000415 C706[7904]0000              mov word [g_idx], 0
+   598                                  .fh_loop:
+   599 0000041B 833E[7904]03                cmp word [g_idx], 3
+   600 00000420 7D4C                        jge .grid_done
+   601                                  
+   602 00000422 8B1E[7904]                  mov bx, [g_idx]
+   603 00000426 D1E3                        shl bx, 1
+   604 00000428 8BBF[7104]                  mov di, [floor_ytab + bx]
+   605                                  
+   606                                      ; Interpolate left edge
+   607 0000042C 89F8                        mov ax, di
+   608 0000042E 2DA500                      sub ax, WALL_BOTTOM
+   609 00000431 BBCAFF                      mov bx, FLOOR_LEFT - GRID_LEFT
+   610 00000434 F7EB                        imul bx
+   611 00000436 BB1900                      mov bx, FLOOR_DEPTH
+   612 00000439 F7FB                        idiv bx
+   613 0000043B 83C03E                      add ax, GRID_LEFT
+   614 0000043E A3[7B04]                    mov [g_base], ax
+   615                                  
+   616                                      ; Interpolate right edge
+   617 00000441 89F8                        mov ax, di
+   618 00000443 2DA500                      sub ax, WALL_BOTTOM
+   619 00000446 BB3300                      mov bx, FLOOR_RIGHT - GRID_RIGHT
+   620 00000449 F7EB                        imul bx
+   621 0000044B BB1900                      mov bx, FLOOR_DEPTH
+   622 0000044E F7FB                        idiv bx
+   623 00000450 050101                      add ax, GRID_RIGHT
+   624 00000453 A3[7D04]                    mov [g_right], ax
+   625                                  
+   626                                      ; Draw horizontal line
+   627 00000456 8B36[7B04]                  mov si, [g_base]
+   628                                  .fh_x_loop:
+   629 0000045A 3B36[7D04]                  cmp si, [g_right]
+   630 0000045E 7F08                        jg .fh_next
+   631 00000460 B101                        mov cl, COLOR_GRID
+   632 00000462 E834FC                      call put_pixel
+   633 00000465 46                          inc si
+   634 00000466 EBF2                        jmp .fh_x_loop
+   635                                  .fh_next:
+   636 00000468 FF06[7904]                  inc word [g_idx]
+   637 0000046C EBAD                        jmp .fh_loop
+   638                                  
+   639                                  .grid_done:
+   640 0000046E 07                          pop es
+   641 0000046F 61                          popa
+   642 00000470 C3                          ret
+   643                                  
+   644                                  ; --- Grid working variables ---
+   645 00000471 AB00B400BE00            floor_ytab: dw 171, 180, 190
+   646 00000477 0000                    g_x:        dw 0
+   647 00000479 0000                    g_idx:      dw 0
+   648 0000047B 0000                    g_base:     dw 0
+   649 0000047D 0000                    g_right:    dw 0
+   650                                  
+   651                                  ; ============================================
+   652                                  ; Restore Grid — Copy prerendered grid to back buffer
+   653                                  ; Both even and odd CGA banks (16KB total)
+   654                                  ; ============================================
+   655                                  restore_grid:
+   656 0000047F 60                          pusha
+   657 00000480 1E                          push ds
+   658 00000481 06                          push es
+   659                                  
+   660 00000482 A1[1A05]                    mov ax, [grid_seg]
+   661 00000485 8ED8                        mov ds, ax
+   662 00000487 2EA1[1805]                  mov ax, [cs:buffer_seg]
+   663 0000048B 8EC0                        mov es, ax
+   664                                  
+   665                                      ; Even bank
+   666 0000048D 31F6                        xor si, si
+   667 0000048F 31FF                        xor di, di
+   668 00000491 B9A00F                      mov cx, 4000
+   669 00000494 F3A5                        rep movsw
+   670                                  
+   671                                      ; Odd bank
+   672 00000496 BE0020                      mov si, BUFFER_ODD
+   673 00000499 BF0020                      mov di, BUFFER_ODD
+   674 0000049C B9A00F                      mov cx, 4000
+   675 0000049F F3A5                        rep movsw
+   676                                  
+   677 000004A1 07                          pop es
+   678 000004A2 1F                          pop ds
+   679 000004A3 61                          popa
+   680 000004A4 C3                          ret
+   681                                  
+   682                                  ; ============================================
+   683                                  ; Flip Buffer — Copy back buffer to CGA VRAM
+   684                                  ; ============================================
+   685                                  flip_buffer:
+   686 000004A5 60                          pusha
+   687 000004A6 1E                          push ds
+   688 000004A7 06                          push es
+   689                                  
+   690 000004A8 A1[1805]                    mov ax, [buffer_seg]
+   691 000004AB 8ED8                        mov ds, ax
+   692 000004AD B800B8                      mov ax, CGA_SEGMENT
+   693 000004B0 8EC0                        mov es, ax
+   694                                  
+   695                                      ; Even bank
+   696 000004B2 31F6                        xor si, si
+   697 000004B4 31FF                        xor di, di
+   698 000004B6 B9A00F                      mov cx, 4000
+   699 000004B9 F3A5                        rep movsw
+   700                                  
+   701                                      ; Odd bank
+   702 000004BB BE0020                      mov si, BUFFER_ODD
+   703 000004BE BF0020                      mov di, CGA_ODD
+   704 000004C1 B9A00F                      mov cx, 4000
+   705 000004C4 F3A5                        rep movsw
+   706                                  
+   707 000004C6 07                          pop es
+   708 000004C7 1F                          pop ds
+   709 000004C8 61                          popa
+   710 000004C9 C3                          ret
+   711                                  
+   712                                  ; ============================================
+   713                                  ; Wait for Vertical Retrace (bit 3 of port 3DAh)
+   714                                  ; ============================================
+   715                                  wait_vsync:
+   716 000004CA 50                          push ax
+   717 000004CB 52                          push dx
+   718 000004CC BADA03                      mov dx, 0x3DA
+   719 000004CF EC                      .w1: in al, dx                  ; Wait for retrace to end
+   720 000004D0 A808                        test al, 8
+   721 000004D2 75FB                        jnz .w1
+   722 000004D4 EC                      .w2: in al, dx                  ; Wait for retrace to begin
+   723 000004D5 A808                        test al, 8
+   724 000004D7 74FB                        jz .w2
+   725 000004D9 5A                          pop dx
+   726 000004DA 58                          pop ax
+   727 000004DB C3                          ret
+   728                                  
+   729                                  ; ============================================
+   730                                  ; Play Boing — Rising-pitch chirp via PC speaker
+   731                                  ; ============================================
+   732                                  play_boing:
+   733 000004DC 50                          push ax
+   734 000004DD 53                          push bx
+   735 000004DE 51                          push cx
+   736 000004DF 52                          push dx
+   737                                  
+   738                                      ; Set PIT channel 2 to mode 3 (square wave)
+   739 000004E0 B0B6                        mov al, 0xB6
+   740 000004E2 E643                        out 0x43, al
+   741                                  
+   742                                      ; Start at ~500Hz
+   743 000004E4 B85209                      mov ax, 2386
+   744 000004E7 E642                        out 0x42, al
+   745 000004E9 88E0                        mov al, ah
+   746 000004EB E642                        out 0x42, al
+   747                                  
+   748                                      ; Enable speaker
+   749 000004ED E461                        in al, 0x61
+   750 000004EF 0C03                        or al, 0x03
+   751 000004F1 E661                        out 0x61, al
+   752                                  
+   753                                      ; Sweep pitch upward
+   754 000004F3 BB5209                      mov bx, 2386
+   755                                  .boing_loop:
+   756 000004F6 89D8                        mov ax, bx
+   757 000004F8 E642                        out 0x42, al
+   758 000004FA 88E0                        mov al, ah
+   759 000004FC E642                        out 0x42, al
+   760 000004FE B9F401                      mov cx, 500
+   761 00000501 E2FE                    .delay: loop .delay
+   762 00000503 81C3C800                    add bx, 200
+   763 00000507 81FB401F                    cmp bx, 8000
+   764 0000050B 7CE9                        jl .boing_loop
+   765                                  
+   766                                      ; Silence speaker
+   767 0000050D E461                        in al, 0x61
+   768 0000050F 24FC                        and al, 0xFC
+   769 00000511 E661                        out 0x61, al
+   770                                  
+   771 00000513 5A                          pop dx
+   772 00000514 59                          pop cx
+   773 00000515 5B                          pop bx
+   774 00000516 58                          pop ax
+   775 00000517 C3                          ret
+   776                                  
+   777                                  ; ============================================
+   778                                  ; Data Section
+   779                                  ; ============================================
+   780                                  
+   781                                  ; --- Buffer segment addresses (computed at startup) ---
+   782 00000518 0000                    buffer_seg: dw 0
+   783 0000051A 0000                    grid_seg:   dw 0
+   784                                  
+   785                                  ; --- Ball state ---
+   786 0000051C A000                    ball_x:     dw BALL_START_X
+   787 0000051E 7C00                    ball_y:     dw BALL_GROUND_Y
+   788 00000520 0500                    ball_dx:    dw 5
+   789 00000522 0000                    frame:      dw 0
+   790 00000524 0000                    rotation:   dw 0
+   791                                  
+   792                                  ; --- Bounce table (64 entries, half-sine arc 0..255..0) ---
+   793                                  ; Indexes into this at 2 entries/frame for smooth, Amiga-style bounce
+   794                                  bounce_table:
+   795 00000526 00000D001900250032-         dw 0, 13, 25, 37, 50, 62, 74, 86
+   795 0000052F 003E004A005600     
+   796 00000536 62006D00780083008E-         dw 98, 109, 120, 131, 142, 152, 162, 171
+   796 0000053F 009800A200AB00     
+   797 00000546 B400BD00C500CD00D4-         dw 180, 189, 197, 205, 212, 219, 225, 231
+   797 0000054F 00DB00E100E700     
+   798 00000556 EC00F000F400F700FA-         dw 236, 240, 244, 247, 250, 252, 254, 255
+   798 0000055F 00FC00FE00FF00     
+   799 00000566 FF00FF00FE00FC00FA-         dw 255, 255, 254, 252, 250, 247, 244, 240
+   799 0000056F 00F700F400F000     
+   800 00000576 EC00E700E100DB00D4-         dw 236, 231, 225, 219, 212, 205, 197, 189
+   800 0000057F 00CD00C500BD00     
+   801 00000586 B400AB00A20098008E-         dw 180, 171, 162, 152, 142, 131, 120, 109
+   801 0000058F 00830078006D00     
+   802 00000596 620056004A003E0032-         dw 98, 86, 74, 62, 50, 37, 25, 13
+   802 0000059F 00250019000D00     
+   803                                  
+   804                                  ; --- Sphere-mapping lookup tables ---
+   805                                  
+   806                                  ; sphere_angle[x] = asin(x/R) * 128 / (pi/2)
+   807                                  ; Maps pixel offset 0..R to angular position 0..128
+   808                                  sphere_angle:
+   809 000005A6 00020406080A0C0E10-         db 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 29, 31
+   809 000005AF 121416181A1D1F     
+   810 000005B6 212326282A2D2F3134-         db 33, 35, 38, 40, 42, 45, 47, 49, 52, 54, 57, 60, 63, 66, 69, 72
+   810 000005BF 36393C3F424548     
+   811 000005C6 4B4F52565B5F666D80          db 75, 79, 82, 86, 91, 95, 102, 109, 128
+   812                                  
+   813                                  ; span_half[iy] = floor(sqrt(R^2 - iy^2))
+   814                                  ; Circle half-width at each row offset from center
+   815                                  span_half:
+   816 000005CF 282727272727272727-         db 40, 39, 39, 39, 39, 39, 39, 39, 39, 38
+   816 000005D8 26                 
+   817 000005D9 262626252525242423-         db 38, 38, 38, 37, 37, 37, 36, 36, 35, 35
+   817 000005E2 23                 
+   818 000005E3 22222120201F1E1D1C-         db 34, 34, 33, 32, 32, 31, 30, 29, 28, 27
+   818 000005EC 1B                 
+   819 000005ED 1A1918161513110F0C-         db 26, 25, 24, 22, 21, 19, 17, 15, 12, 8
+   819 000005F6 08                 
+   820 000005F7 00                          db 0
+   821                                  
+   822                                  ; recip_R[s] = round(R * 256 / s)
+   823                                  ; Replaces per-pixel division with multiply+shift
+   824                                  recip_R:
+   825 000005F8 0000                        dw 0                                            ; s=0 (unused)
+   826 000005FA 00280014550D000A00-         dw 10240, 5120, 3413, 2560, 2048, 1707, 1463, 1280
+   826 00000603 08AB06B7050005     
+   827 0000060A 72040004A303550314-         dw 1138, 1024, 931, 853, 788, 731, 683, 640
+   827 00000613 03DB02AB028002     
+   828 0000061A 5A0239021B020002E8-         dw 602, 569, 539, 512, 488, 465, 445, 427
+   828 00000623 01D101BD01AB01     
+   829 0000062A 9A018A017B016E0161-         dw 410, 394, 379, 366, 353, 341, 330, 320
+   829 00000633 0155014A014001     
+   830 0000063A 36012D0125011C0115-         dw 310, 301, 293, 284, 277, 269, 263, 256
+   830 00000643 010D0107010001     
+   831                                  
+   832                                  ; --- CGA pixel packing tables ---
+   833                                  
+   834                                  ; AND mask to clear 2 bits at pixel position (x & 3)
+   835                                  pixel_mask:
+   836 0000064A 3FCFF3FC                    db 00111111b, 11001111b, 11110011b, 11111100b
+   837                                  
+   838                                  ; OR value for each (position, color) combination
+   839                                  ; Index = position * 4 + color
+   840                                  pixel_or:
+   841 0000064E 004080C0                    db 00000000b, 01000000b, 10000000b, 11000000b  ; pos 0 (bits 7:6)
+   842 00000652 00102030                    db 00000000b, 00010000b, 00100000b, 00110000b  ; pos 1 (bits 5:4)
+   843 00000656 0004080C                    db 00000000b, 00000100b, 00001000b, 00001100b  ; pos 2 (bits 3:2)
+   844 0000065A 00010203                    db 00000000b, 00000001b, 00000010b, 00000011b  ; pos 3 (bits 1:0)
