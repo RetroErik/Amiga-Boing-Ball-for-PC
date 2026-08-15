@@ -1,18 +1,21 @@
-# Amiga Boing Ball Demo — CGA & Olivetti PC1
+# Amiga Boing Ball Demo — CGA, Olivetti PC1 & ACV-1030
 
 A recreation of the legendary **Amiga Boing Ball** demo (1984 Winter CES) in two versions:
 
 - **CGA** — 320×200, 4 colors (Mode 4), runs on any CGA-compatible PC
 - **Olivetti PC1** — 160×200, 16 colors (hidden mode), uses the V6355D's extended palette
+- **ACV-1030** — 160×200, 16-color hidden mode on a 12 MHz 286 with the ACV-1030 ISA card
 
 By **Retro Erik** — [YouTube: Retro Hardware and Software](https://www.youtube.com/@RetroErik)
 
 ![IBM PC / Compatible](https://img.shields.io/badge/Platform-IBM%20PC%20%2F%20Compatible-blue)
 ![CGA](https://img.shields.io/badge/Platform-CGA-blue)
 ![Olivetti Prodest PC1](https://img.shields.io/badge/Platform-Olivetti%20Prodest%20PC1-blue)
+![ACV-1030](https://img.shields.io/badge/Platform-ACV--1030-blue)
 ![License](https://img.shields.io/badge/License-CC%20BY--NC%204.0-green)
 
 ### 📥 [Download PC1BOING.COM — Olivetti PC1 version](PC1%20Boing/PC1BOING.COM)
+### 📥 [Download ACVBoing.COM — ACV-1030 version](ACV%20Boing/bin/ACVBoing.COM)
 ### 📥 [Download CGABOING.COM — CGA version](CGA%20Boing/CGABOING.COM)
 
 Written in 100% x86 assembly (NASM). Both run as DOS .COM executables on real hardware and in DOSBox.
@@ -61,6 +64,18 @@ Olivetti PC1 hidden mode (160×200, 4bpp, 16-color palette):
 | Grid lines | Purple | Purple (R=3, G=0, B=7) |
 | Background | Light grey | Black |
 
+### ACV-1030 Version
+
+The ACV-1030 port retains the PC1 packed 160x200x16 framebuffer and CGA
+interlace layout, but uses the documented `B800h` color/graphics window and
+full DX-based `03D8h`, `03D9h`, `03DDh`, and `03DEh` access. It is verified on
+a 12 MHz 286 with `67h=18h` and NTSC color timing (`65h=01h`).
+
+| Output | Color behavior |
+|---------|----------------|
+| Composite | Uses the programmed palette: black background, blue/purple grid, red checks, and white checks. Verified working on hardware. |
+| CGA/TTL | Uses fixed IRGB interpretations of the same color indexes. The composite palette does not affect this output, so colors are less faithful to the intended palette. |
+
 ## Building
 
 ### Requirements
@@ -79,6 +94,16 @@ nasm -f bin "CGA Boing/CGABoing.asm" -o "CGA Boing/CGABOING.COM"
 nasm -f bin "PC1 Boing/PC1Boing.asm" -o "PC1 Boing/PC1BOING.COM"
 ```
 
+### ACV-1030 Version
+
+```bash
+nasm -f bin "ACV Boing/ACV-Boing.asm" -o "ACV Boing/bin/ACVBoing.COM" -l "ACV Boing/bin/ACVBoing.lst"
+```
+
+The port targets an Intel 80286 and needs an ACV-1030 card. See the focused
+[hardware test plan](ACV%20Boing/ACV-Boing-HARDWARE-TEST-PLAN.md) for the
+separate CGA/TTL and composite checks.
+
 ### Run in DOSBox
 
 ```
@@ -90,7 +115,7 @@ CGABOING.COM
 
 ### Run on Real Hardware
 
-Copy the .COM file to a DOS boot floppy or CF card. The CGA version runs on any CGA-compatible PC. The PC1 version requires a machine with the Yamaha V6355D video chip — known models include the Olivetti Prodest PC1, and probably the Zenith Z-180 and PCs with the ACV-1030 ISA card.
+Copy the .COM file to a DOS boot floppy or CF card. The CGA version runs on any CGA-compatible PC. The PC1 version requires an Olivetti Prodest PC1. `ACVBoing.COM` requires an ACV-1030 card and has been verified on a 12 MHz 286 through its composite output.
 
 ## How It Works
 
@@ -127,14 +152,14 @@ The PC1 version includes several key optimizations:
 
 ### Memory Layout Differences
 
-| | CGA (320×200) | PC1 (160×200) |
-|--|---------------|---------------|
-| Bits per pixel | 2 (4 pixels/byte) | 4 (2 pixels/byte) |
-| VRAM segment | B800h | B000h |
-| Even rows | +0000h | +0000h |
-| Odd rows | +2000h | +2000h |
-| Bytes/row | 80 | 80 |
-| Ball radius | 40px | 20px (doubled vertically) |
+| | CGA (320×200) | PC1 (160×200) | ACV-1030 (160×200) |
+|--|---------------|---------------|---------------------|
+| Bits per pixel | 2 (4 pixels/byte) | 4 (2 pixels/byte) | 4 (2 pixels/byte) |
+| VRAM segment | B800h | B000h | B800h |
+| Even rows | +0000h | +0000h | +0000h |
+| Odd rows | +2000h | +2000h | +2000h |
+| Bytes/row | 80 | 80 | 80 |
+| Ball radius | 40px | 20px (doubled vertically) | 20px (doubled vertically) |
 
 ### Lookup Tables
 
@@ -159,6 +184,10 @@ Amiga Boing Demo/
     ├── PC1Boing.asm        PC1 source (160×200, 16 colors)
     ├── PC1BOING.COM        Pre-built PC1 binary
     └── PC1Boing.png        Screenshot
+└── ACV Boing/
+  ├── ACV-Boing.asm       ACV-1030 source (160×200, 16 colors)
+  ├── bin/ACVBoing.COM    Pre-built ACV-1030 binary
+  └── ACV-Boing-HARDWARE-TEST-PLAN.md
 ```
 
 ## Credits
