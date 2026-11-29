@@ -7,7 +7,8 @@
 ; Colors: black, cyan, magenta, white
 ;
 ; Controls: ESC = quit
-; Assemble: nasm -f bin cgaboing.asm -o CGABOING.COM
+; Version 1: nasm -f bin CGABoing.asm -o CGABNG1.COM
+; Version 2: add -DCACHED_BALL=1 and output CGABNG2.COM
 ; ============================================
 
 [BITS 16]
@@ -17,9 +18,11 @@ CPU 186
 ; --- Screen geometry ---
 SCREEN_WIDTH    equ 320
 SCREEN_HEIGHT   equ 200
+ROW_BYTES       equ SCREEN_WIDTH / 4
 CGA_SEGMENT     equ 0xB800
-CGA_ODD         equ 0x2000      ; CGA odd scanline bank
-BUFFER_ODD      equ 0x2000      ; Same offset in our buffers
+BUFFER_ODD      equ 0x2000      ; Odd scanline bank in RAM and VRAM
+BUFFER_BYTES    equ 0x4000
+STACK_RESERVE   equ 1024
 
 ; --- CGA palette 1, high intensity ---
 COLOR_BG        equ 0           ; Black background
@@ -32,6 +35,26 @@ BALL_RADIUS     equ 40          ; Pixels (80px diameter)
 BALL_START_X    equ 160         ; Center of screen
 BALL_GROUND_Y   equ 124         ; Y at floor level
 BOUNCE_HEIGHT   equ 55          ; Max bounce above ground
+BALL_ROWS       equ 2 * BALL_RADIUS - 1 ; Zero-width poles are skipped
+ROTATION_STEP   equ 4
+
+%ifdef CACHED_BALL
+ROTATION_PERIOD equ 64          ; Two 32-unit checker bands
+CACHE_ROW_BYTES equ (2 * BALL_RADIUS + 4) / 4 + 1 ; Packed row + shift padding
+CACHE_FRAME_BYTES equ BALL_ROWS * CACHE_ROW_BYTES
+CACHE_BYTES     equ (ROTATION_PERIOD / ROTATION_STEP) * CACHE_FRAME_BYTES
+%else
+CACHE_BYTES     equ 0
+%endif
+WORKSPACE_BYTES equ 2 * BUFFER_BYTES + CACHE_BYTES
+
+; --- I/O and speaker timing ---
+PORT_CGA_STATUS equ 0x3DA
+PORT_PIT_MODE   equ 0x43
+PORT_PIT_CLOCK  equ 0x40
+PORT_PIT_TONE   equ 0x42
+PORT_SPEAKER    equ 0x61
+BOING_STEP      equ 8000        ; Channel 0 counts (~3.4 ms in BIOS mode 3)
 
 ; --- Grid layout (Amiga-style room) ---
 GRID_LEFT       equ 62          ; Wall left edge
@@ -48,6 +71,32 @@ FLOOR_COL_SP    equ 20          ; Floor column spacing at bottom
 ; Entry Point
 ; ============================================
 start:
+    cld
+    cmp sp, BUFFER_OFFSET + WORKSPACE_BYTES + STACK_RESERVE
+    jae .memory_ok
+    mov dx, no_memory
+    mov ah, 0x09
+    int 0x21
+    mov ax, 0x4C01
+    int 0x21
+.memory_ok:
+    mov ax, cs
+    add ax, BUFFER_OFFSET / 16
+    mov [buffer_seg], ax
+    add ax, BUFFER_BYTES / 16
+    mov [grid_seg], ax
+%ifdef CACHED_BALL
+    add ax, BUFFER_BYTES / 16
+    mov [cache_seg], ax
+    call build_ball_cache
+%endif
+    call prerender_grid
+
+    mov ah, 0x0F
+    int 0x10
+    and al, 0x7F
+    mov [orig_video_mode], al
+
     ; Set CGA mode 4 (320x200, 4 colors)
     mov ax, 0x0004
     int 0x10
@@ -57,54 +106,50 @@ start:
     mov al, 00110000b
     out dx, al
 
-    ; Allocate two 16KB off-screen buffers past our code
-    mov ax, cs
-    add ax, 0x0200
-    mov [buffer_seg], ax        ; Back buffer
-    add ax, 0x0400
-    mov [grid_seg], ax          ; Pre-rendered grid
-
-    ; Draw the grid once into grid_seg
-    call prerender_grid
+    ; Publish the static grid once before switching to dirty updates.
+    call restore_grid
+    call flip_buffer
 
     ; Set initial state
     mov word [ball_x], BALL_START_X
-    mov word [ball_y], BALL_GROUND_Y - BOUNCE_HEIGHT
-    mov word [ball_dx], 5
-    mov word [frame], 0
     mov word [rotation], 0
 
 ; ============================================
 ; Main Loop
 ; ============================================
 main_loop:
-    call restore_grid           ; Copy grid to back buffer
     call calculate_bounce       ; Update ball Y from bounce table
+    call find_dirty_rect
+    call restore_grid
+%ifdef CACHED_BALL
+    call draw_cached_ball
+%else
     call draw_ball              ; Render sphere-mapped ball
+%endif
     call wait_vsync             ; Sync to vertical retrace
-    call flip_buffer            ; Copy back buffer to VRAM
+    call flip_buffer            ; Copy the changed region to VRAM
 
-    ; Advance animation state
-    inc word [frame]
-    add word [rotation], 4
-
-    ; Move ball horizontally
+    ; React to the position just displayed, not the next frame's position.
     mov ax, [ball_x]
-    add ax, [ball_dx]
-    mov [ball_x], ax
-
-    ; Bounce off walls
     cmp ax, BALL_RADIUS + 20
     jg .no_left
     mov word [ball_dx], 5
-    call play_boing
+    jmp .boing
 .no_left:
-    mov ax, [ball_x]
     cmp ax, SCREEN_WIDTH - BALL_RADIUS - 20
-    jl .no_right
+    jl .check_floor
     mov word [ball_dx], -5
+    jmp .boing
+.check_floor:
+    cmp word [ball_y], BALL_GROUND_Y
+    jne .advance
+.boing:
     call play_boing
-.no_right:
+.advance:
+    inc word [frame]
+    add word [rotation], ROTATION_STEP
+    add ax, [ball_dx]
+    mov [ball_x], ax
 
     ; Check for ESC key
     mov ah, 1
@@ -116,10 +161,9 @@ main_loop:
     jne main_loop
 
     ; Silence speaker and exit
-    in al, 0x61
-    and al, 0xFC
-    out 0x61, al
-    mov ax, 0x0003
+    call silence_speaker
+    xor ah, ah
+    mov al, [orig_video_mode]
     int 0x10
     mov ax, 0x4C00
     int 0x21
@@ -179,7 +223,7 @@ calculate_bounce:
     push bx
 
     mov bx, [frame]
-    shl bx, 1                  ; 2 entries per frame (faster bounce)
+    shl bx, 1                  ; Convert the frame index to a word offset.
     and bx, 0x7E               ; Wrap to 64 entries
     mov ax, [bounce_table + bx]
 
@@ -194,13 +238,6 @@ calculate_bounce:
     sub bx, ax
     mov [ball_y], bx
 
-    ; Boing sound at bottom of each bounce
-    mov bx, [frame]
-    and bx, 0x1F
-    cmp bx, 0
-    jne .no_boing
-    call play_boing
-.no_boing:
     pop bx
     pop ax
     ret
@@ -226,6 +263,8 @@ draw_ball:
     mov word [ball_iy], -BALL_RADIUS
 
 .y_loop:
+    call service_boing
+
     ; Get circle half-width for this row
     mov bx, [ball_iy]
     test bx, bx
@@ -497,10 +536,10 @@ prerender_grid:
     mov es, ax
     xor di, di
     xor ax, ax
-    mov cx, 4000
+    mov cx, ROW_BYTES * SCREEN_HEIGHT / 4
     rep stosw
     mov di, BUFFER_ODD
-    mov cx, 4000
+    mov cx, ROW_BYTES * SCREEN_HEIGHT / 4
     rep stosw
 
     ; --- Back wall: 16 vertical lines ---
@@ -649,8 +688,41 @@ g_base:     dw 0
 g_right:    dw 0
 
 ; ============================================
-; Restore Grid — Copy prerendered grid to back buffer
-; Both even and odd CGA banks (16KB total)
+; Find the byte-aligned rectangle covering both ball positions.
+; ============================================
+find_dirty_rect:
+    mov ax, [ball_x]
+    mov bx, [prev_x]
+    mov [prev_x], ax
+    cmp ax, bx
+    jbe .x_sorted
+    xchg ax, bx
+.x_sorted:
+    sub ax, BALL_RADIUS
+    shr ax, 2
+    mov [dirty_x], ax
+    add bx, BALL_RADIUS
+    shr bx, 2
+    sub bx, ax
+    inc bx
+    mov [dirty_width], bx
+
+    mov ax, [ball_y]
+    mov bx, [prev_y]
+    mov [prev_y], ax
+    cmp ax, bx
+    jbe .y_sorted
+    xchg ax, bx
+.y_sorted:
+    sub bx, ax
+    add bx, BALL_ROWS
+    mov [dirty_height], bx
+    sub ax, BALL_RADIUS - 1
+    mov [dirty_y], ax
+    ret
+
+; ============================================
+; Restore the affected grid region to the back buffer.
 ; ============================================
 restore_grid:
     pusha
@@ -662,25 +734,14 @@ restore_grid:
     mov ax, [cs:buffer_seg]
     mov es, ax
 
-    ; Even bank
-    xor si, si
-    xor di, di
-    mov cx, 4000
-    rep movsw
-
-    ; Odd bank
-    mov si, BUFFER_ODD
-    mov di, BUFFER_ODD
-    mov cx, 4000
-    rep movsw
-
+    call copy_dirty_rect
     pop es
     pop ds
     popa
     ret
 
 ; ============================================
-; Flip Buffer — Copy back buffer to CGA VRAM
+; Copy the affected region from the back buffer to CGA VRAM.
 ; ============================================
 flip_buffer:
     pusha
@@ -692,22 +753,130 @@ flip_buffer:
     mov ax, CGA_SEGMENT
     mov es, ax
 
-    ; Even bank
-    xor si, si
-    xor di, di
-    mov cx, 4000
-    rep movsw
-
-    ; Odd bank
-    mov si, BUFFER_ODD
-    mov di, CGA_ODD
-    mov cx, 4000
-    rep movsw
-
+    call copy_dirty_rect
     pop es
     pop ds
     popa
     ret
+
+copy_dirty_rect:
+    mov bx, [cs:dirty_y]
+    shl bx, 1
+    mov bx, [cs:cga_rows + bx]
+    add bx, [cs:dirty_x]
+    mov dx, [cs:dirty_height]
+    mov bp, [cs:dirty_width]
+.row:
+    mov si, bx
+    mov di, bx
+    mov cx, bp
+    shr cx, 1
+    rep movsw
+    adc cx, cx                 ; Copy the last byte for odd widths.
+    rep movsb
+    xor bx, BUFFER_ODD
+    test bx, BUFFER_ODD
+    jnz .next
+    add bx, ROW_BYTES
+.next:
+    dec dx
+    jnz .row
+    ret
+
+%ifdef CACHED_BALL
+; ============================================
+; Render each rotation phase once against transparent pixels (color 0).
+; ============================================
+build_ball_cache:
+    mov es, [buffer_seg]
+    xor di, di
+    xor ax, ax
+    mov cx, BUFFER_BYTES / 2
+    rep stosw
+
+    mov es, [cache_seg]
+    mov word [ball_x], BALL_RADIUS
+    mov word [ball_y], BALL_RADIUS - 1
+    xor di, di
+.phase:
+    call draw_ball
+    push ds
+    mov ds, [buffer_seg]
+    xor bx, bx
+.row:
+    mov si, [cs:cga_rows + bx]
+    mov cx, CACHE_ROW_BYTES - 1
+    rep movsb
+    xor al, al
+    stosb                      ; Padding for pixel shifts in the blitter.
+    add bx, 2
+    cmp bx, 2 * BALL_ROWS
+    jb .row
+    pop ds
+    add word [rotation], ROTATION_STEP
+    cmp word [rotation], ROTATION_PERIOD
+    jb .phase
+    ret
+
+draw_cached_ball:
+    pusha
+    push ds
+    push es
+    mov es, [buffer_seg]
+    mov dx, [ball_x]
+    sub dx, BALL_RADIUS
+    mov cx, dx
+    and cx, 3
+    shl cl, 1                  ; Two bits per pixel.
+    shr dx, 2
+    mov bx, [ball_y]
+    sub bx, BALL_RADIUS - 1
+    shl bx, 1
+    mov ax, [rotation]
+    and ax, ROTATION_PERIOD - 1
+    shr ax, 2
+    imul si, ax, CACHE_FRAME_BYTES
+    mov ds, [cache_seg]
+    mov bp, BALL_ROWS
+.row:
+    call service_boing
+    mov di, [cs:cga_rows + bx]
+    add di, dx
+    push dx
+    xor ah, ah
+    mov ch, CACHE_ROW_BYTES
+.packed:
+    lodsb
+    mov dh, al
+    shr ax, cl                 ; AH holds the preceding source byte.
+    mov ah, dh
+    test al, al
+    jz .transparent
+    mov dl, al
+    and dl, 0xAA               ; Both ball colors have the high bit set.
+    cmp dl, 0xAA
+    je .opaque
+    mov dh, dl
+    shr dl, 1
+    or dl, dh
+    not dl                     ; Keep the grid only in transparent pairs.
+    and dl, [es:di]
+    or al, dl
+.opaque:
+    mov [es:di], al
+.transparent:
+    inc di
+    dec ch
+    jnz .packed
+    pop dx
+    add bx, 2
+    dec bp
+    jnz .row
+    pop es
+    pop ds
+    popa
+    ret
+%endif
 
 ; ============================================
 ; Wait for Vertical Retrace (bit 3 of port 3DAh)
@@ -715,11 +884,13 @@ flip_buffer:
 wait_vsync:
     push ax
     push dx
-    mov dx, 0x3DA
-.w1: in al, dx                  ; Wait for retrace to end
+    mov dx, PORT_CGA_STATUS
+.w1: call service_boing
+    in al, dx                   ; Wait for retrace to end
     test al, 8
     jnz .w1
-.w2: in al, dx                  ; Wait for retrace to begin
+.w2: call service_boing
+    in al, dx                   ; Wait for retrace to begin
     test al, 8
     jz .w2
     pop dx
@@ -727,51 +898,72 @@ wait_vsync:
     ret
 
 ; ============================================
-; Play Boing — Rising-pitch chirp via PC speaker
+; Start a falling-pitch boing; advance it during rendering/retrace.
 ; ============================================
 play_boing:
     push ax
     push bx
-    push cx
-    push dx
 
-    ; Set PIT channel 2 to mode 3 (square wave)
     mov al, 0xB6
-    out 0x43, al
+    out PORT_PIT_MODE, al       ; Channel 2: square wave, low/high bytes.
+    mov bx, boing_divisors_end - boing_divisors
+    mov [boing_step], bl
+    call set_boing_pitch
 
-    ; Start at ~500Hz
-    mov ax, 2386
-    out 0x42, al
-    mov al, ah
-    out 0x42, al
-
-    ; Enable speaker
-    in al, 0x61
+    in al, PORT_SPEAKER        ; Read speaker/gate control.
     or al, 0x03
-    out 0x61, al
-
-    ; Sweep pitch upward
-    mov bx, 2386
-.boing_loop:
-    mov ax, bx
-    out 0x42, al
-    mov al, ah
-    out 0x42, al
-    mov cx, 500
-.delay: loop .delay
-    add bx, 200
-    cmp bx, 8000
-    jl .boing_loop
-
-    ; Silence speaker
-    in al, 0x61
-    and al, 0xFC
-    out 0x61, al
-
-    pop dx
-    pop cx
+    out PORT_SPEAKER, al       ; Enable the output and channel 2 gate.
+    call read_boing_clock
+    mov [boing_clock], ax
     pop bx
     pop ax
+    ret
+
+service_boing:
+    cmp byte [cs:boing_step], 0
+    je .done
+    push ax
+    push bx
+    call read_boing_clock
+    mov bx, [cs:boing_clock]
+    sub bx, ax                 ; Channel 0 counts down and wraps.
+    cmp bx, BOING_STEP
+    jb .restore
+    sub word [cs:boing_clock], BOING_STEP
+    sub byte [cs:boing_step], 2
+    jz .silence
+    xor bh, bh
+    mov bl, [cs:boing_step]
+    call set_boing_pitch
+    jmp .restore
+.silence:
+    call silence_speaker
+.restore:
+    pop bx
+    pop ax
+.done:
+    ret
+
+read_boing_clock:
+    xor al, al
+    out PORT_PIT_MODE, al       ; Latch channel 0 without changing DOS timing.
+    in al, PORT_PIT_CLOCK       ; Counter low byte.
+    mov ah, al
+    in al, PORT_PIT_CLOCK       ; Counter high byte.
+    xchg al, ah
+    ret
+
+set_boing_pitch:
+    mov ax, [cs:boing_divisors + bx - 2]
+    out PORT_PIT_TONE, al       ; Channel 2 divisor low byte.
+    mov al, ah
+    out PORT_PIT_TONE, al       ; Channel 2 divisor high byte.
+    ret
+
+silence_speaker:
+    in al, PORT_SPEAKER        ; Read speaker/gate control.
+    and al, 0xFC
+    out PORT_SPEAKER, al       ; Disable the output and channel 2 gate.
     ret
 
 ; ============================================
@@ -781,6 +973,11 @@ play_boing:
 ; --- Buffer segment addresses (computed at startup) ---
 buffer_seg: dw 0
 grid_seg:   dw 0
+%ifdef CACHED_BALL
+cache_seg:  dw 0
+%endif
+orig_video_mode: db 0
+no_memory:  db 'Not enough memory for CGA Boing.', 13, 10, '$'
 
 ; --- Ball state ---
 ball_x:     dw BALL_START_X
@@ -788,9 +985,28 @@ ball_y:     dw BALL_GROUND_Y
 ball_dx:    dw 5
 frame:      dw 0
 rotation:   dw 0
+prev_x:     dw BALL_START_X
+prev_y:     dw BALL_GROUND_Y
+dirty_x:    dw 0
+dirty_y:    dw 0
+dirty_width: dw ROW_BYTES
+dirty_height: dw SCREEN_HEIGHT
+
+boing_step: db 0
+boing_clock: dw 0
+boing_divisors:
+    dw 7986, 7186, 6386, 5586, 4786, 3986, 3186, 2386
+boing_divisors_end:
+
+cga_rows:
+%assign row 0
+%rep SCREEN_HEIGHT
+    dw (row / 2) * ROW_BYTES + (row & 1) * BUFFER_ODD
+%assign row row + 1
+%endrep
 
 ; --- Bounce table (64 entries, half-sine arc 0..255..0) ---
-; Indexes into this at 2 entries/frame for smooth, Amiga-style bounce
+; One entry per frame.
 bounce_table:
     dw 0, 13, 25, 37, 50, 62, 74, 86
     dw 98, 109, 120, 131, 142, 152, 162, 171
@@ -842,3 +1058,8 @@ pixel_or:
     db 00000000b, 00010000b, 00100000b, 00110000b  ; pos 1 (bits 5:4)
     db 00000000b, 00000100b, 00001000b, 00001100b  ; pos 2 (bits 3:2)
     db 00000000b, 00000001b, 00000010b, 00000011b  ; pos 3 (bits 1:0)
+
+program_end:
+BUFFER_OFFSET equ (program_end - $$ + 0x10F) & ~15
+; Fail assembly if the buffers and stack no longer fit in the COM segment.
+times -((BUFFER_OFFSET + WORKSPACE_BYTES + STACK_RESERVE) >> 16) db 0
